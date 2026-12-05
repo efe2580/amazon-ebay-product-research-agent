@@ -59,38 +59,56 @@ class EbayScraper:
         headless = os.getenv("BROWSER_HEADLESS", "true").lower() != "false"
         timeout = int(os.getenv("SCRAPER_TIMEOUT_MS", "30000"))
         query = quote_plus(" ".join(keywords))
+        card_selectors = (
+            "li.s-card, ul.srp-results > li.s-card, li.s-item, "
+            "div.s-item, [data-testid='item-card']"
+        )
 
         async with async_playwright() as pw:
             browser = await pw.chromium.launch(headless=headless)
             page = await browser.new_page(locale="de-DE", user_agent=os.getenv("SCRAPER_USER_AGENT", "") or None)
             try:
                 for page_no in range(1, max_pages + 1):
-                    await page.goto(f"https://www.ebay.de/sch/i.html?_nkw={query}&_pgn={page_no}", wait_until="domcontentloaded", timeout=timeout)
-                    await page.wait_for_timeout(1000)
-                    body = (await page.locator("body").inner_text()).lower()
+                    url = f"https://www.ebay.de/sch/i.html?_nkw={query}&_pgn={page_no}"
+                    await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+                    body_locator = page.locator("body")
+                    await page.wait_for_timeout(1500)
+                    body = (await body_locator.inner_text()).lower()
+                    html = await page.content()
                     if any(term in body for term in ("captcha", "robot check", "sicherheitsprüfung", "verify you are human")):
                         self.last_report = "blocked: CAPTCHA/robot check"
                         raise RuntimeError("eBay.de CAPTCHA/Robot-Sperre erkannt; Suche abgebrochen.")
-                    if any(term in body for term in ("cookie-richtlinie", "cookies akzeptieren", "datenschutzpräferenzen")) and not await page.locator("li.s-item").count():
+                    cards = page.locator(card_selectors)
+                    if not await cards.count():
+                        # Current eBay pages can hydrate cards after DOMContentLoaded.
+                        try:
+                            await page.wait_for_selector("li.s-card, ul.srp-results > li", timeout=min(timeout, 8000))
+                        except Exception:
+                            pass
+                        cards = page.locator(card_selectors)
+                    if not await cards.count() and "s-card" in html:
+                        # Keep an HTML-level signal for changed/late selector wiring.
+                        cards = page.locator("ul.srp-results > li")
+                    if any(term in body for term in ("cookie-richtlinie", "cookies akzeptieren", "datenschutzpräferenzen")) and not await cards.count():
                         self.last_report = "blocked: cookie consent"
                         raise RuntimeError("eBay.de Cookie-/Zustimmungsseite erkannt; Suchergebnisse sind nicht zugänglich.")
 
-                    cards = page.locator("li.s-item, li.s-card, div.s-item")
                     count = await cards.count()
                     raw_cards += count
                     for i in range(count):
                         card = cards.nth(i)
-                        href = await card.locator("a.s-item__link, a.s-card__link").first.get_attribute("href") if await card.locator("a.s-item__link, a.s-card__link").count() else ""
+                        links = card.locator("a.s-card__link, a.s-item__link, a[href*='/itm/']")
+                        href = await links.first.get_attribute("href") if await links.count() else ""
                         match = re.search(r"/itm/(?:[^/]+/)?(\d+)", href or "")
-                        title = await _first_text(card, ["h3.s-item__title", ".s-card__title", "[role='heading']"])
-                        price_text = await _first_text(card, [".s-item__price", ".s-card__price", "[class*='price']"])
+                        title = await _first_text(card, [".s-card__title", "h3.s-item__title", "[role='heading']", "[class*='title']"])
+                        price_text = await _first_text(card, [".s-card__price", ".s-item__price", "[class*='price']"])
                         price = _price(price_text)
                         if not match or not title or title.lower() in {"new listing", "neu eingestellt"} or price is None:
                             parse_failures += 1
                             continue
-                        shipping = _price(await _first_text(card, [".s-item__shipping", ".s-card__shipping", "[class*='shipping']"])) or 0.0
-                        seller = await _first_text(card, [".s-item__seller-info-text", ".s-card__seller-info", "[class*='seller']"])
-                        sold_text = await _first_text(card, [".s-item__hotness", ".s-item__quantitySold", ".s-card__caption", "[class*='sold']"])
+                        shipping = _price(await _first_text(card, [".s-card__shipping", ".s-item__shipping", "[class*='shipping']"])) or 0.0
+                        seller = await _first_text(card, [".s-card__seller-info", ".s-item__seller-info-text", "[class*='seller']"])
+                        sold_text = await _first_text(card, [".s-card__caption", ".s-item__hotness", ".s-item__quantitySold", "[class*='sold']"])
                         sold_match = re.search(r"\d+", sold_text.replace(".", ""))
                         sold = int(sold_match.group()) if sold_match else 0
                         parsed.append(EbayProduct(match.group(1), title, price, shipping, sold, seller, item_url=(href or "").split("?")[0]))
